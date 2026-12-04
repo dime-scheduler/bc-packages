@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Builds the static NuGet feed for the Dime.Scheduler Business Central connector from this
-    repository's GitHub releases.
+    Builds the static NuGet feed for the Dime.Scheduler Business Central connector from the
+    packages published on nuget.org.
 
 .DESCRIPTION
-    Every release in this repository carries the connector's per-major NuGet packages
-    ({publisher}.{name}.BC{major}.{appId}) as assets. This script downloads them all and lays
+    The connector publishes one NuGet package per BC major to nuget.org
+    ({publisher}.{name}.BC{major}.{appId}). This script downloads every listed version and lays
     out a NuGet v3 feed as plain files for GitHub Pages, in the shape the AL VS Code extension
     hardcodes (the Azure DevOps Artifacts layout):
 
@@ -25,73 +25,48 @@
     al.nugetFeeds at the sub-feed matching its platform.
 
     Ids are lowercased because the extension lowercases them in the download URL. Versions are
-    the release tags without the leading 'v' (four-part), so an app.json dependency version
-    matches exactly. The site is rebuilt from scratch on every run.
-
-    Requires the GitHub CLI (gh) authenticated for this repository.
+    padded back to four parts (nuget.org shortens 3.1.0.0 to 3.1.0), so an app.json dependency
+    version matches exactly. Unlisted versions on nuget.org drop out of the feed. The site is rebuilt from scratch on every run.
 
 .EXAMPLE
-    ./scripts/Build-Feed.ps1 -SiteRoot site -BaseUrl https://dime-scheduler.github.io/bc-packages -Repo dime-scheduler/bc-packages
+    ./scripts/Build-Feed.ps1 -SiteRoot site -BaseUrl https://packages.dimescheduler.com
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SiteRoot,
     [Parameter(Mandatory)][string]$BaseUrl,
-    [Parameter(Mandatory)][string]$Repo
+    [string]$AppId = 'f15bbe6d-c2a3-4828-aa98-5a77cff4cd41',
+    # nuget.org account that owns the packages; guards against look-alike ids from others.
+    [string]$Owner = 'dimesoftware'
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $BaseUrl = $BaseUrl.TrimEnd('/')
 if (Test-Path $SiteRoot) { Remove-Item $SiteRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $SiteRoot -Force | Out-Null
-# Release assets are staged here, then laid out once for the root feed and once per BC major.
+# Packages are staged here, then laid out once for the root feed and once per BC major.
 $staging = Join-Path ([System.IO.Path]::GetTempPath()) "bcfeed_$([guid]::NewGuid().ToString('N'))"
 
-function Read-NuspecId {
-    param([string]$Path)
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
-    try {
-        $entry = $zip.Entries | Where-Object { $_.FullName -like '*.nuspec' } | Select-Object -First 1
-        if (-not $entry) { throw "No nuspec found in '$Path'." }
-        $reader = New-Object System.IO.StreamReader($entry.Open())
-        try { ([xml]$reader.ReadToEnd()).package.metadata.id } finally { $reader.Dispose() }
-    }
-    finally { $zip.Dispose() }
-}
-
-$releases = gh release list --repo $Repo --limit 200 --json tagName,isDraft,isPrerelease | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0) { throw 'gh release list failed.' }
-$download = Join-Path $staging '_releases'
+$query = "https://azuresearch-usnc.nuget.org/query?q=$AppId&prerelease=false&take=100"
+$results = (Invoke-RestMethod -Uri $query).data | Where-Object { $_.id -like "*.$AppId" -and $_.owners -contains $Owner }
 $packages = @{}
-try {
-    foreach ($release in $releases | Where-Object { -not $_.isDraft }) {
-        if ($release.tagName -notmatch '^v(\d+\.\d+\.\d+\.\d+)$') {
-            Write-Warning "Skipping release '$($release.tagName)': tag is not v<major>.<minor>.<build>.<revision>."
-            continue
-        }
-        $version = $Matches[1]
-        $dir = Join-Path $download $release.tagName
-        gh release download $release.tagName --repo $Repo --pattern '*.nupkg' --dir $dir
-        if ($LASTEXITCODE -ne 0) { throw "gh release download failed for $($release.tagName)." }
-        foreach ($nupkg in Get-ChildItem $dir -Filter '*.nupkg') {
-            $id = (Read-NuspecId $nupkg.FullName).ToLowerInvariant()
-            $target = Join-Path $staging "$id/$version"
-            New-Item -ItemType Directory -Path $target -Force | Out-Null
-            Copy-Item $nupkg.FullName -Destination (Join-Path $target "$id.$version.nupkg")
-            if (-not $packages.ContainsKey($id)) { $packages[$id] = @() }
-            $packages[$id] += [version]$version
-            Write-Host "$id $version"
-        }
+foreach ($result in $results) {
+    $id = $result.id.ToLowerInvariant()
+    foreach ($listed in $result.versions.version) {
+        $v = [version]$listed
+        $version = [version]::new($v.Major, $v.Minor, [math]::Max($v.Build, 0), [math]::Max($v.Revision, 0))
+        $target = Join-Path $staging "$id/$version"
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$id/$listed/$id.$listed.nupkg" -OutFile (Join-Path $target "$id.$version.nupkg")
+        if (-not $packages.ContainsKey($id)) { $packages[$id] = @() }
+        $packages[$id] += $version
+        Write-Host "$id $version"
     }
 }
-finally {
-    Remove-Item $download -Recurse -Force -ErrorAction SilentlyContinue
-}
-if ($packages.Count -eq 0) { throw "No packages found in releases of $Repo." }
+if ($packages.Count -eq 0) { throw "No packages found on nuget.org for app $AppId owned by $Owner." }
 
 # Newest BC major first; ids without a BC tag sort last.
 function Get-BcMajor { param([string]$Id) if ($Id -match '\.bc(\d+)\.') { [int]$Matches[1] } else { -1 } }
