@@ -1,11 +1,11 @@
 name: Feed
 
-# Rebuilds the static NuGet feed on GitHub Pages from this repository's releases. The
-# bc-connector publish workflow creates a release here for every connector version, which
-# triggers this. See scripts/Build-Feed.ps1 for the feed layout and why it exists.
+# Rebuilds the static NuGet feed on GitHub Pages from the connector packages on nuget.org.
+# Checks daily and deploys only when nuget.org lists a version the live feed does not have.
+# See scripts/Build-Feed.ps1 for the feed layout and why it exists.
 on:
-  release:
-    types: [published, edited, deleted]
+  schedule:
+    - cron: '41 5 * * *'
   workflow_dispatch:
   push:
     branches: [master]
@@ -13,37 +13,65 @@ on:
       - .github/workflows/feed.yml
       - scripts/Build-Feed.ps1
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
 concurrency:
   group: feed
   cancel-in-progress: true
 
+env:
+  # FEED_BASE_URL is a repository variable; set it once a custom domain is configured.
+  BASE_URL: ${{ vars.FEED_BASE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    env:
-      GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
+      # GitHub disables schedules in public repos after 60 days without commits; re-enabling resets that.
+      - name: Keep schedule alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT repos/${{ github.repository }}/actions/workflows/feed.yml/enable
 
       - name: Build feed
         shell: pwsh
-        # FEED_BASE_URL is a repository variable; set it once a custom domain is configured.
-        run: ./scripts/Build-Feed.ps1 -SiteRoot site -Repo ${{ github.repository }} -BaseUrl "${{ vars.FEED_BASE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}"
+        run: ./scripts/Build-Feed.ps1 -SiteRoot site -BaseUrl $env:BASE_URL
+
+      # Manual and push runs always deploy; scheduled runs only when the package versions changed.
+      - name: Compare with live feed
+        id: diff
+        shell: pwsh
+        run: |
+          $key = { param($feed) ($feed.data | ForEach-Object { "$($_.id)=$(@($_.versions.version) -join ',')" } | Sort-Object) -join ';' }
+          $new = & $key (Get-Content site/nuget/v3/search.json -Raw | ConvertFrom-Json)
+          try { $old = & $key (Invoke-RestMethod "$env:BASE_URL/nuget/v3/search.json") } catch { $old = '' }
+          $changed = '${{ github.event_name }}' -ne 'schedule' -or $new -ne $old
+          Write-Host "Live: $old`nNew:  $new`nChanged: $changed"
+          "changed=$($changed.ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-pages-artifact@v4
+        if: steps.diff.outputs.changed == 'true'
         with:
           path: site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
 
       - name: Deploy to GitHub Pages
         id: deploy

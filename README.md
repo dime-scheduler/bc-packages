@@ -1,6 +1,6 @@
 # Dime.Scheduler Business Central packages
 
-Distribution point for the [Dime.Scheduler Business Central connector](https://github.com/dime-scheduler/bc-connector): every connector version is a [release](../../releases) here carrying one NuGet package per supported Business Central major, and those releases are served as a NuGet feed on GitHub Pages.
+Distribution point for the [Dime.Scheduler Business Central connector](https://github.com/dime-scheduler/bc-connector): the connector's packages on nuget.org, one per supported Business Central major, are mirrored here as a NuGet feed on GitHub Pages.
 
 | | |
 |---|---|
@@ -50,16 +50,15 @@ nuget.org works for these tools as well; the feed here is a second source.
 
 ## How it is published
 
-1. The bc-connector publish workflow builds every major on a GitHub release and creates a release here with the same tag (`v3.1.0.0`) and the `.nupkg` files as assets. It authenticates with the `BC_PACKAGES_TOKEN` secret, a fine-grained token with *Contents: write* on this repository.
-2. The release triggers [feed.yml](.github/workflows/feed.yml), which runs [Build-Feed.ps1](scripts/Build-Feed.ps1): it downloads every release's packages and writes the feed as plain files, then deploys them to GitHub Pages.
+The bc-connector release workflow publishes the packages to nuget.org only; nothing is pushed here, so no cross-repository token is involved. [feed.yml](.github/workflows/feed.yml) runs daily, rebuilds the feed from nuget.org with [Build-Feed.ps1](scripts/Build-Feed.ps1) and deploys it only when nuget.org lists a version the live feed does not have. After a release, run the Feed workflow by hand to have the new version on the feed right away (give nuget.org a few minutes to index it first).
 
-Releases can also be created by hand with the same tag format; the feed rebuilds on any release change. Nothing is committed to this repository per version.
+Versions follow nuget.org: unlisting a version there removes it from the feed on the next deploy. Nothing is committed to this repository per version.
 
 ### Domain
 
 The site is served on `packages.dimescheduler.com`: a DNS `CNAME` to `dime-scheduler.github.io`, the host under *Settings > Pages > Custom domain* with HTTPS enforced, and the repository variable `FEED_BASE_URL` set to `https://packages.dimescheduler.com` so the URLs inside the feed match. Changing the host means updating all three and re-running the Feed workflow.
 
-The `github-pages` environment must allow deployments from `v*` tags as well as `master`, because release-triggered runs carry the tag as their ref.
+GitHub disables scheduled workflows in public repositories after 60 days without commits; every Feed run re-enables its own workflow to keep the schedule alive.
 
 ## Why not just nuget.org
 
